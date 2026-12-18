@@ -33,6 +33,7 @@ import (
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/meta"
+	"github.com/crossplane/crossplane-runtime/v2/pkg/reference"
 	"github.com/crossplane/crossplane-runtime/v2/pkg/resource"
 )
 
@@ -50,6 +51,7 @@ const (
 	errMarshalExisting           = "cannot marshal the existing object into JSON"
 	errMarshalResolved           = "cannot marshal the object with the resolved references into JSON"
 	errPreparePatch              = "cannot prepare the JSON merge patch for the resolved object"
+	errUnmarshalPatch            = "cannot unmarshal the prepared JSON merge patch"
 	errUpdateManagedStatus       = "cannot update managed resource status"
 	errResolveReferences         = "cannot resolve references"
 	errUpdateCriticalAnnotations = "cannot update critical annotations"
@@ -193,6 +195,18 @@ func (a *APILocalSecretPublisher) UnpublishConnection(_ context.Context, _ resou
 	return nil
 }
 
+// nilEmptyStringEqual treats a nil *string and a *string pointing at the
+// empty string as equal. Generated ResolveReferences implementations rewrite
+// resolvable spec fields through reference.ToPtrValue, which maps the empty
+// string back to nil. Treating that rewrite as a change would emit an
+// explicit null into the server-side apply patch prepared below, which the
+// API server rejects for typed fields ("in body must be of type string:
+// null"), wedging the managed resource in a permanent reconcile-error loop
+// whenever the empty string is pinned in the spec.
+var nilEmptyStringEqual = cmp.Comparer(func(x, y *string) bool {
+	return reference.FromPtrValue(x) == reference.FromPtrValue(y)
+})
+
 // An APISimpleReferenceResolver resolves references from one managed resource
 // to others by calling the referencing resource's ResolveReferences method, if
 // any.
@@ -232,6 +246,52 @@ func prepareJSONMerge(existing, resolved runtime.Object) ([]byte, error) {
 	return patch, errors.Wrap(err, errPreparePatch)
 }
 
+// dropNulls removes explicit nulls from the given JSON merge patch document.
+// A null is how a JSON merge patch expresses a field removal, but the API
+// server rejects an apply configuration that carries a null for a typed
+// field, so removals cannot be expressed in the apply patches prepared here
+// and would block any other change in the same patch. It returns nil if
+// nothing but removals - and optionally the apiVersion and kind - was
+// changed, so that the caller can skip the patch entirely: applying a
+// configuration that owns no fields would prune the fields the caller's
+// field owner previously applied.
+func dropNulls(patch []byte) ([]byte, error) {
+	var m map[string]any
+	if err := json.Unmarshal(patch, &m); err != nil {
+		return nil, errors.Wrap(err, errUnmarshalPatch)
+	}
+
+	pruneNulls(m)
+	content := false
+	for k := range m {
+		if k != "apiVersion" && k != "kind" {
+			content = true
+			break
+		}
+	}
+	if !content {
+		return nil, nil
+	}
+
+	return json.Marshal(m)
+}
+
+// pruneNulls removes null-valued keys from m, recursing into nested objects
+// and removing them once they become empty.
+func pruneNulls(m map[string]any) {
+	for k, v := range m {
+		switch t := v.(type) {
+		case nil:
+			delete(m, k)
+		case map[string]any:
+			pruneNulls(t)
+			if len(t) == 0 {
+				delete(m, k)
+			}
+		}
+	}
+}
+
 // ResolveReferences of the supplied managed resource by calling its
 // ResolveReferences method, if any.
 func (a *APISimpleReferenceResolver) ResolveReferences(ctx context.Context, mg resource.Managed) error {
@@ -249,7 +309,7 @@ func (a *APISimpleReferenceResolver) ResolveReferences(ctx context.Context, mg r
 		return errors.Wrap(err, errResolveReferences)
 	}
 
-	if cmp.Equal(existing, mg, cmpopts.EquateEmpty()) {
+	if cmp.Equal(existing, mg, cmpopts.EquateEmpty(), nilEmptyStringEqual) {
 		// The resource didn't change during reference resolution.
 		return nil
 	}
@@ -257,6 +317,16 @@ func (a *APISimpleReferenceResolver) ResolveReferences(ctx context.Context, mg r
 	patch, err := prepareJSONMerge(existing, mg)
 	if err != nil {
 		return err
+	}
+
+	patch, err = dropNulls(patch)
+	if err != nil {
+		return err
+	}
+	if len(patch) == 0 {
+		// The only changes reference resolution made were removals, which
+		// an apply patch cannot express, and everything else is unchanged.
+		return nil
 	}
 
 	return errors.Wrap(a.client.Patch(ctx, mg, client.RawPatch(types.ApplyPatchType, patch), client.FieldOwner(fieldOwnerAPISimpleRefResolver), client.ForceOwnership), errPatchManaged)

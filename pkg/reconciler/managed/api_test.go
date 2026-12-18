@@ -18,6 +18,7 @@ package managed
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
@@ -386,6 +387,175 @@ func (r *mockSimpleReferencer) DeepCopyObject() runtime.Object {
 
 func (r *mockSimpleReferencer) Equal(s *mockSimpleReferencer) bool {
 	return cmp.Equal(r.Managed, s.Managed)
+}
+
+// optionalRefValueManaged mimics the shape of generated types with a
+// resolvable string field, whose generated ResolveReferences rewrites the
+// field through reference.ToPtrValue.
+type optionalRefValueManaged struct {
+	fake.Managed
+
+	Spec                  optionalRefValueSpec                       `json:"spec,omitempty"`
+	MockResolveReferences func(context.Context, client.Reader) error `json:"-"`
+}
+
+type optionalRefValueSpec struct {
+	ForProvider optionalRefValueParams `json:"forProvider,omitempty"`
+}
+
+type optionalRefValueParams struct {
+	Value *string `json:"value,omitempty"`
+}
+
+func (m *optionalRefValueManaged) ResolveReferences(ctx context.Context, c client.Reader) error {
+	return m.MockResolveReferences(ctx, c)
+}
+
+func (m *optionalRefValueManaged) DeepCopyObject() runtime.Object {
+	out := &optionalRefValueManaged{}
+
+	j, err := json.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+
+	_ = json.Unmarshal(j, out)
+
+	return out
+}
+
+func TestDropNulls(t *testing.T) {
+	cases := map[string]struct {
+		patch string
+		want  string
+	}{
+		"RemovalOnlyPatchIsDropped": {
+			patch: `{"apiVersion":"g/v1","kind":"K","spec":{"forProvider":{"value":null}}}`,
+			want:  "",
+		},
+		"NullsDroppedValuesKept": {
+			patch: `{"apiVersion":"g/v1","kind":"K","spec":{"forProvider":{"value":null,"other":"x"}}}`,
+			want:  `{"apiVersion":"g/v1","kind":"K","spec":{"forProvider":{"other":"x"}}}`,
+		},
+		"NoNullsUntouched": {
+			patch: `{"apiVersion":"g/v1","kind":"K","spec":{"forProvider":{"value":"x"}}}`,
+			want:  `{"apiVersion":"g/v1","kind":"K","spec":{"forProvider":{"value":"x"}}}`,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := dropNulls([]byte(tc.patch))
+			if err != nil {
+				t.Fatalf("dropNulls(...): unexpected error: %v", err)
+			}
+
+			if diff := cmp.Diff(tc.want, string(got)); diff != "" {
+				t.Errorf("\ndropNulls(...): -want, +got:\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNilEmptyStringEqual(t *testing.T) {
+	empty := ""
+	x := "x"
+
+	cases := map[string]struct {
+		a, b *optionalRefValueParams
+		want bool
+	}{
+		"NilAndEmptyAreEqual": {
+			a:    &optionalRefValueParams{},
+			b:    &optionalRefValueParams{Value: &empty},
+			want: true,
+		},
+		"DifferentValuesAreNotEqual": {
+			a:    &optionalRefValueParams{Value: &empty},
+			b:    &optionalRefValueParams{Value: &x},
+			want: false,
+		},
+		"NilAndValueAreNotEqual": {
+			a:    &optionalRefValueParams{},
+			b:    &optionalRefValueParams{Value: &x},
+			want: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := cmp.Equal(tc.a, tc.b, nilEmptyStringEqual); got != tc.want {
+				t.Errorf("cmp.Equal(...): -want, +got: %v != %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestResolveReferencesPointerRewrites(t *testing.T) {
+	empty := ""
+	resolved := "resolved"
+	stale := "stale"
+
+	cases := map[string]struct {
+		reason    string
+		value     *string
+		resolve   func(m *optionalRefValueManaged)
+		wantPatch string
+	}{
+		"PinnedEmptyStringIsStable": {
+			reason: "A resolution that rewrites a pinned empty string to nil must not be patched, because the merge patch would carry a null that the API server rejects in an apply configuration.",
+			value:  &empty,
+			resolve: func(m *optionalRefValueManaged) {
+				m.Spec.ForProvider.Value = nil
+			},
+			wantPatch: "",
+		},
+		"ResolutionStillApplies": {
+			reason: "A resolution that resolves a value must still be patched.",
+			resolve: func(m *optionalRefValueManaged) {
+				m.Spec.ForProvider.Value = &resolved
+			},
+			wantPatch: `{"spec":{"forProvider":{"value":"resolved"}}}`,
+		},
+		"StaleValueRemovalIsSkipped": {
+			reason: "A resolution that clears a stale value to nil must not be patched, because the merge patch would carry a null that the API server rejects in an apply configuration.",
+			value:  &stale,
+			resolve: func(m *optionalRefValueManaged) {
+				m.Spec.ForProvider.Value = nil
+			},
+			wantPatch: "",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var patchData []byte
+
+			c := &test.MockClient{
+				MockPatch: func(_ context.Context, _ client.Object, p client.Patch, _ ...client.PatchOption) error {
+					var err error
+					patchData, err = p.Data(nil)
+					return err
+				},
+			}
+
+			mg := &optionalRefValueManaged{
+				Spec: optionalRefValueSpec{ForProvider: optionalRefValueParams{Value: tc.value}},
+			}
+			mg.MockResolveReferences = func(_ context.Context, _ client.Reader) error {
+				tc.resolve(mg)
+				return nil
+			}
+
+			if err := NewAPISimpleReferenceResolver(c).ResolveReferences(context.Background(), mg); err != nil {
+				t.Fatalf("ResolveReferences(...): unexpected error: %v", err)
+			}
+
+			if diff := cmp.Diff(tc.wantPatch, string(patchData)); diff != "" {
+				t.Errorf("\nResolveReferences(...): -wantPatch, +gotPatch:\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestResolveReferences(t *testing.T) {
