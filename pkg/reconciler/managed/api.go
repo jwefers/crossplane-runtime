@@ -203,6 +203,8 @@ func (a *APILocalSecretPublisher) UnpublishConnection(_ context.Context, _ resou
 // API server rejects for typed fields ("in body must be of type string:
 // null"), wedging the managed resource in a permanent reconcile-error loop
 // whenever the empty string is pinned in the spec.
+//
+//nolint:gochecknoglobals // We treat this as a constant.
 var nilEmptyStringEqual = cmp.Comparer(func(x, y *string) bool {
 	return reference.FromPtrValue(x) == reference.FromPtrValue(y)
 })
