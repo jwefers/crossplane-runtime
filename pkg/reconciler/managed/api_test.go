@@ -395,12 +395,12 @@ func (r *mockSimpleReferencer) Equal(s *mockSimpleReferencer) bool {
 type optionalRefValueManaged struct {
 	fake.Managed
 
-	Spec                  optionalRefValueSpec                       `json:"spec,omitempty"`
+	Spec                  optionalRefValueSpec                       `json:"spec,omitzero"`
 	MockResolveReferences func(context.Context, client.Reader) error `json:"-"`
 }
 
 type optionalRefValueSpec struct {
-	ForProvider optionalRefValueParams `json:"forProvider,omitempty"`
+	ForProvider optionalRefValueParams `json:"forProvider,omitzero"`
 }
 
 type optionalRefValueParams struct {
@@ -411,6 +411,7 @@ func (m *optionalRefValueManaged) ResolveReferences(ctx context.Context, c clien
 	return m.MockResolveReferences(ctx, c)
 }
 
+//nolint:musttag // We only use JSON to round-trip convert this mock.
 func (m *optionalRefValueManaged) DeepCopyObject() runtime.Object {
 	out := &optionalRefValueManaged{}
 
