@@ -122,7 +122,14 @@ func (rr *MultiNamespacedResolutionRequest) IsNoOp() bool {
 	// can invalidate the cache and trigger a new resolution by explicitly clearing
 	// the resolved values. This is a little unintuitive for the APIMultiResolver
 	// but mimics the UX of the MultiNamespacedResolutionRequest and simplifies the overall mental model.
-	if len(rr.CurrentValues) > 0 && !isAlways {
+	//
+	// The cache holds the values resolved for the current list of references, so
+	// it's only valid while it has the same shape: if the references were edited
+	// to add or remove entries the values are recomputed from the references.
+	// Otherwise a resolution would only ever grow the value list and never shrink
+	// it, silently retaining the values of removed references.
+	if len(rr.CurrentValues) > 0 && !isAlways &&
+		(len(rr.References) == 0 || len(rr.CurrentValues) == len(rr.References)) {
 		return true
 	}
 
