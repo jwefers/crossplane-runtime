@@ -249,14 +249,11 @@ func prepareJSONMerge(existing, resolved runtime.Object) ([]byte, error) {
 }
 
 // dropNulls removes explicit nulls from the given JSON merge patch document.
-// A null is how a JSON merge patch expresses a field removal, but the API
-// server rejects an apply configuration that carries a null for a typed
-// field, so removals cannot be expressed in the apply patches prepared here
-// and would block any other change in the same patch. It returns nil if
-// nothing but removals - and optionally the apiVersion and kind - was
-// changed, so that the caller can skip the patch entirely: applying a
-// configuration that owns no fields would prune the fields the caller's
-// field owner previously applied.
+// The API server rejects a null for a typed field, so the removals a merge
+// patch would express cannot be sent here and would block any other change in
+// the same patch. It returns nil if nothing but removals - and optionally the
+// apiVersion and kind - was changed, so that the caller can skip the patch
+// entirely: the resolution changed no value that can be written.
 func dropNulls(patch []byte) ([]byte, error) {
 	var m map[string]any
 	if err := json.Unmarshal(patch, &m); err != nil {
@@ -331,7 +328,13 @@ func (a *APISimpleReferenceResolver) ResolveReferences(ctx context.Context, mg r
 		return nil
 	}
 
-	return errors.Wrap(a.client.Patch(ctx, mg, client.RawPatch(types.ApplyPatchType, patch), client.FieldOwner(fieldOwnerAPISimpleRefResolver), client.ForceOwnership), errPatchManaged)
+	// The patch is prepared as the set of fields reference resolution changed, so
+	// it has to be written as a merge patch: a merge patch writes exactly the
+	// fields it carries. An apply patch would instead replace the whole field set
+	// of fieldOwnerAPISimpleRefResolver, deleting every field an earlier resolution
+	// wrote and this pass omits. Kinds whose generated resolver writes more than
+	// one field then loop: each pass restores its own field and deletes the other.
+	return errors.Wrap(a.client.Patch(ctx, mg, client.RawPatch(types.MergePatchType, patch), client.FieldOwner(fieldOwnerAPISimpleRefResolver)), errPatchManaged)
 }
 
 // A RetryingCriticalAnnotationUpdater is a CriticalAnnotationUpdater that

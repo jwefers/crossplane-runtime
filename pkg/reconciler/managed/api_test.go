@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/crossplane/crossplane-runtime/v2/pkg/errors"
@@ -504,7 +505,7 @@ func TestResolveReferencesPointerRewrites(t *testing.T) {
 		wantPatch string
 	}{
 		"PinnedEmptyStringIsStable": {
-			reason: "A resolution that rewrites a pinned empty string to nil must not be patched, because the merge patch would carry a null that the API server rejects in an apply configuration.",
+			reason: "A resolution that rewrites a pinned empty string to nil must not be patched, because the merge patch would carry a null that the API server rejects for a typed field.",
 			value:  &empty,
 			resolve: func(m *optionalRefValueManaged) {
 				m.Spec.ForProvider.Value = nil
@@ -519,7 +520,7 @@ func TestResolveReferencesPointerRewrites(t *testing.T) {
 			wantPatch: `{"spec":{"forProvider":{"value":"resolved"}}}`,
 		},
 		"StaleValueRemovalIsSkipped": {
-			reason: "A resolution that clears a stale value to nil must not be patched, because the merge patch would carry a null that the API server rejects in an apply configuration.",
+			reason: "A resolution that clears a stale value to nil must not be patched, because the merge patch would carry a null that the API server rejects for a typed field.",
 			value:  &stale,
 			resolve: func(m *optionalRefValueManaged) {
 				m.Spec.ForProvider.Value = nil
@@ -556,6 +557,93 @@ func TestResolveReferencesPointerRewrites(t *testing.T) {
 				t.Errorf("\nResolveReferences(...): -wantPatch, +gotPatch:\n%s", diff)
 			}
 		})
+	}
+}
+
+// twoRefValueManaged mimics the shape of generated types whose resolver writes
+// more than one field, e.g. a managed resource resolving both a user id and a
+// list of role ids.
+type twoRefValueManaged struct {
+	fake.Managed
+
+	Spec                  twoRefValueSpec                            `json:"spec,omitzero"`
+	MockResolveReferences func(context.Context, client.Reader) error `json:"-"`
+}
+
+type twoRefValueSpec struct {
+	ForProvider twoRefValueParams `json:"forProvider,omitzero"`
+}
+
+type twoRefValueParams struct {
+	UserID *string  `json:"userId,omitempty"`
+	Roles  []string `json:"roles,omitempty"`
+}
+
+func (m *twoRefValueManaged) ResolveReferences(ctx context.Context, c client.Reader) error {
+	return m.MockResolveReferences(ctx, c)
+}
+
+//nolint:musttag // We only use JSON to round-trip convert this mock.
+func (m *twoRefValueManaged) DeepCopyObject() runtime.Object {
+	out := &twoRefValueManaged{}
+
+	j, err := json.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+
+	_ = json.Unmarshal(j, out)
+
+	return out
+}
+
+// TestResolveReferencesLeavesUntouchedFieldsAlone pins the patch type reference
+// resolution writes with. The prepared patch carries only the fields the
+// resolution changed, so writing it as an apply patch would replace the whole
+// field set of the resolver's field owner and delete every field an earlier pass
+// wrote that this one omits. A merge patch leaves those fields alone.
+func TestResolveReferencesLeavesUntouchedFieldsAlone(t *testing.T) {
+	userID := "auth0|user"
+
+	var (
+		gotType types.PatchType
+		gotData []byte
+	)
+
+	c := &test.MockClient{
+		MockPatch: func(_ context.Context, _ client.Object, p client.Patch, _ ...client.PatchOption) error {
+			var err error
+			gotType = p.Type()
+			gotData, err = p.Data(nil)
+
+			return err
+		},
+	}
+
+	mg := &twoRefValueManaged{
+		Spec: twoRefValueSpec{ForProvider: twoRefValueParams{
+			UserID: &userID,
+			Roles:  []string{"rol-a", "rol-b"},
+		}},
+	}
+	mg.MockResolveReferences = func(_ context.Context, _ client.Reader) error {
+		// The reference list shrank, so only the resolved list changes.
+		mg.Spec.ForProvider.Roles = []string{"rol-a"}
+
+		return nil
+	}
+
+	if err := NewAPISimpleReferenceResolver(c).ResolveReferences(context.Background(), mg); err != nil {
+		t.Fatalf("ResolveReferences(...): unexpected error: %v", err)
+	}
+
+	if gotType != types.MergePatchType {
+		t.Errorf("ResolveReferences(...): want patch type %q, got %q", types.MergePatchType, gotType)
+	}
+
+	const wantPatch = `{"spec":{"forProvider":{"roles":["rol-a"]}}}`
+	if diff := cmp.Diff(wantPatch, string(gotData)); diff != "" {
+		t.Errorf("\nResolveReferences(...): -wantPatch, +gotPatch:\n%s", diff)
 	}
 }
 
